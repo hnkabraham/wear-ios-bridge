@@ -1,0 +1,8 @@
+version: 1
+bundleID: com.wearosios.WearOSoniOS
+product: WearOSoniOS
+infoPath: xtool-support/Info.plist
+entitlementsPath: WearOSoniOS/WearOSoniOS.entitlements
+iconPath: WearOSoniOS/Assets.xcassets/AppIcon.appiconset/WearOSBridgeIcon.png
+resources:
+  - WearOSoniOS/PrivacyInfo.xcprivacy

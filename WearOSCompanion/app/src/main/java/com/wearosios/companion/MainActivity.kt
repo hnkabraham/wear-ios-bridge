@@ -342,6 +342,18 @@ private fun HealthCard(health: WatchHealthState) {
                 Text("${health.calories.toInt()} kcal", style = MaterialTheme.typography.caption2)
                 Text(String.format(Locale.US, "%.1f km", health.distanceMeters / 1_000), style = MaterialTheme.typography.caption2)
             }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+                Text("${health.floors.toInt()} floors", style = MaterialTheme.typography.caption2)
+                Text(
+                    when {
+                        health.isAsleep -> "Sleeping"
+                        health.lastSleepMinutes > 0 ->
+                            "Sleep ${health.lastSleepMinutes / 60}h ${health.lastSleepMinutes % 60}m"
+                        else -> "Sleep --"
+                    },
+                    style = MaterialTheme.typography.caption2
+                )
+            }
             Text(health.status, style = MaterialTheme.typography.caption2, color = MaterialTheme.colors.onSurfaceVariant)
         }
     }

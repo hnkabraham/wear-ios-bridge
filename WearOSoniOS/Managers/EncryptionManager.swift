@@ -42,16 +42,21 @@ class EncryptionManager {
         }
     }
     
-    /// Returns the public key as Data to share with the Watch
+    /// Returns the public key to share with the Watch: the uncompressed 65-byte
+    /// SEC1/X9.63 form (0x04 || X || Y), which is what the watch's protocol expects.
+    /// (CryptoKit's rawRepresentation is the 64-byte X || Y form without the prefix.)
     func getPublicKeyData() -> Data? {
-        return publicKey?.rawRepresentation
+        return publicKey?.x963Representation
     }
-    
+
     /// Computes the shared secret using the Watch's public key
     func computeSharedSecret(from remotePublicKeyData: Data) throws {
         guard let privateKey = privateKey else { throw EncryptionError.keysNotGenerated }
-        
-        let remotePublicKey = try P256.KeyAgreement.PublicKey(rawRepresentation: remotePublicKeyData)
+
+        // The watch sends the 65-byte X9.63 form; accept the 64-byte raw form too.
+        let remotePublicKey = remotePublicKeyData.count == 65
+            ? try P256.KeyAgreement.PublicKey(x963Representation: remotePublicKeyData)
+            : try P256.KeyAgreement.PublicKey(rawRepresentation: remotePublicKeyData)
         let sharedSecret = try privateKey.sharedSecretFromKeyAgreement(with: remotePublicKey)
         
         // Derive a symmetric session key from the shared secret

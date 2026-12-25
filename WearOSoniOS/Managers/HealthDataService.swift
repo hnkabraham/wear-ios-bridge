@@ -170,7 +170,14 @@ class HealthDataService: NSObject {
             try await healthKitManager.saveVO2Max(value: event.value, date: date)
         case .flightsClimbed:
             try await healthKitManager.saveFlightsClimbed(count: event.value, startDate: startDate, endDate: endDate)
-        case .workoutStarted, .workoutEnded, .sleepStarted, .sleepEnded, .unknown, .UNRECOGNIZED:
+        case .sleepEnded:
+            // The watch detects asleep/awake, not sleep stages.
+            try await healthKitManager.saveSleepAnalysis(
+                sleepStage: .asleepUnspecified,
+                startDate: startDate,
+                endDate: endDate
+            )
+        case .workoutStarted, .workoutEnded, .sleepStarted, .unknown, .UNRECOGNIZED:
             throw HealthDataImportError.unsupportedEventType
         }
     }
@@ -210,6 +217,7 @@ class HealthDataService: NSObject {
         case .distance: return ("distance", "m")
         case .vo2Max: return ("vo2Max", "mL/kg/min")
         case .flightsClimbed: return ("flights", "count")
+        case .sleepEnded: return ("sleep", "min")
         default: return ("event", "")
         }
     }
@@ -237,6 +245,11 @@ class HealthDataService: NSObject {
             return event.value >= 20 && event.value <= 120
         case .vo2Max:
             return event.value >= 10 && event.value <= 90
+        case .sleepEnded:
+            // A finished sleep between 10 minutes and 24 hours that doesn't end in the future.
+            let duration = endDate.timeIntervalSince(startDate)
+            return event.value > 0 && duration >= 10 * 60 && duration <= 24 * 60 * 60 &&
+                endDate <= now.addingTimeInterval(60 * 5)
         default:
             return true
         }

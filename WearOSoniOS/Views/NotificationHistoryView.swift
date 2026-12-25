@@ -3,7 +3,10 @@ import SwiftData
 
 struct NotificationHistoryView: View {
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \PersistentNotification.timestamp, order: .reverse) private var notifications: [PersistentNotification]
+    // Query used as a plain DynamicProperty rather than the @Query macro, whose
+    // plugin is unavailable in xtool's Linux toolchain.
+    private let notificationsQuery = Query(sort: \PersistentNotification.timestamp, order: .reverse)
+    private var notifications: [PersistentNotification] { notificationsQuery.wrappedValue }
     @EnvironmentObject private var ancsManager: ANCSManager
     @EnvironmentObject private var themeManager: ThemeManager
     @State private var showPairingGuide = false

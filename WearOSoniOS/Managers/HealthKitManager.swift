@@ -121,11 +121,11 @@ class HealthKitManager: ObservableObject {
             HKQuantityType.quantityType(forIdentifier: $0)
         })
 
-        let typesToWrite = Set<HKSampleType>(quantityTypes)
+        let typesToWrite = Set<HKSampleType>(quantityTypes).union(Self.categoryTypesToWrite)
         try await healthStore.requestAuthorization(toShare: typesToWrite, read: [])
 
         await MainActor.run {
-            self.isAuthorized = quantityTypes.allSatisfy {
+            self.isAuthorized = typesToWrite.allSatisfy {
                 self.healthStore.authorizationStatus(for: $0) == .sharingAuthorized
             }
             if !self.isAuthorized {
@@ -152,7 +152,10 @@ class HealthKitManager: ObservableObject {
         let quantityTypes = quantityIdentifiers.compactMap {
             HKQuantityType.quantityType(forIdentifier: $0)
         }
-        let isAuthorized = !quantityTypes.isEmpty && quantityTypes.allSatisfy {
+        // Includes sleep, so users who granted access before sleep sync was added are
+        // asked again and see the new permission.
+        let typesToWrite: [HKSampleType] = quantityTypes + Array(Self.categoryTypesToWrite)
+        let isAuthorized = !quantityTypes.isEmpty && typesToWrite.allSatisfy {
             healthStore.authorizationStatus(for: $0) == .sharingAuthorized
         }
 
@@ -226,6 +229,11 @@ class HealthKitManager: ObservableObject {
     }
 
     // MARK: - Sleep Tracking
+
+    /// Category types the bridge writes, alongside the quantity types above.
+    private static var categoryTypesToWrite: Set<HKSampleType> {
+        Set([HKCategoryType.categoryType(forIdentifier: .sleepAnalysis)].compactMap { $0 })
+    }
 
     func saveSleepAnalysis(
         sleepStage: HKCategoryValueSleepAnalysis,

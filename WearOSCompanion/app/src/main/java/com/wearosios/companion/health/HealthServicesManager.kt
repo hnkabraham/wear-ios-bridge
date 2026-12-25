@@ -7,6 +7,8 @@ import androidx.health.services.client.PassiveListenerCallback
 import androidx.health.services.client.data.DataPointContainer
 import androidx.health.services.client.data.DataType
 import androidx.health.services.client.data.PassiveListenerConfig
+import androidx.health.services.client.data.UserActivityInfo
+import androidx.health.services.client.data.UserActivityState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -37,10 +39,27 @@ class HealthServicesManager(private val context: Context) {
     private val _distanceFlow = MutableStateFlow(0.0)
     val distanceFlow: StateFlow<Double> = _distanceFlow
 
+    private val _floorsFlow = MutableStateFlow(0.0)
+    val floorsFlow: StateFlow<Double> = _floorsFlow
+
+    /**
+     * Called when the watch reports the user fell asleep (true) or stopped sleeping (false),
+     * with the time the state changed. That time may be in the past.
+     */
+    @Volatile
+    var onSleepStateChanged: ((asleep: Boolean, changedAtMillis: Long) -> Unit)? = null
+
     private val scope = CoroutineScope(Dispatchers.Default)
     private val passiveListenerCallback = object : PassiveListenerCallback {
         override fun onNewDataPointsReceived(dataPoints: DataPointContainer) {
             handlePassiveData(dataPoints)
+        }
+
+        override fun onUserActivityInfoReceived(info: UserActivityInfo) {
+            val asleep = info.userActivityState == UserActivityState.USER_ACTIVITY_ASLEEP
+            if (!asleep && info.userActivityState == UserActivityState.USER_ACTIVITY_UNKNOWN) return
+            Log.d(TAG, "User activity: ${info.userActivityState} since ${info.stateChangeTime}")
+            onSleepStateChanged?.invoke(asleep, info.stateChangeTime.toEpochMilli())
         }
 
         override fun onRegistrationFailed(throwable: Throwable) {
@@ -59,9 +78,13 @@ class HealthServicesManager(private val context: Context) {
                         DataType.STEPS_DAILY,
                         DataType.HEART_RATE_BPM,
                         DataType.CALORIES_DAILY,
-                        DataType.DISTANCE_DAILY
+                        DataType.DISTANCE_DAILY,
+                        DataType.FLOORS_DAILY
                     )
-                ).build()
+                )
+                    // Sleep detection: Health Services reports asleep/awake transitions.
+                    .setShouldUserActivityInfoBeRequested(true)
+                    .build()
 
                 passiveMonitoringClient.setPassiveListenerCallback(
                     config,
@@ -123,6 +146,12 @@ class HealthServicesManager(private val context: Context) {
             val distance = dataPoint.value.toDouble()
             _distanceFlow.value = distance
             Log.d(TAG, "Distance: $distance meters")
+        }
+
+        dataPoints.getData(DataType.FLOORS_DAILY).forEach { dataPoint ->
+            val floors = dataPoint.value.toDouble()
+            _floorsFlow.value = floors
+            Log.d(TAG, "Floors: $floors")
         }
     }
 }

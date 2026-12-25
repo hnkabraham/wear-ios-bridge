@@ -10,3 +10,10 @@ DerivedData/
 .swiftpm/
 *.ipa
 *.apk
+
+# xtool build output
+/xtool/
+/.build/
+
+# xtool build-server config (machine-local)
+/.bsp/

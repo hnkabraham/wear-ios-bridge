@@ -30,6 +30,9 @@ data class WatchHealthState(
     val heartRate: Double = 0.0,
     val calories: Double = 0.0,
     val distanceMeters: Double = 0.0,
+    val floors: Double = 0.0,
+    val lastSleepMinutes: Long = 0,
+    val isAsleep: Boolean = false,
     val status: String = "Waiting for health data"
 )
 

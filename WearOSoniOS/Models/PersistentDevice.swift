@@ -1,3 +1,4 @@
+#if !SWIFT_PACKAGE // xtool builds use PersistentModels+Expanded.swift
 import Foundation
 import SwiftData
 import CoreBluetooth
@@ -323,3 +324,4 @@ final class PersistentCall {
         return String(format: "%d:%02d", minutes, seconds)
     }
 }
+#endif

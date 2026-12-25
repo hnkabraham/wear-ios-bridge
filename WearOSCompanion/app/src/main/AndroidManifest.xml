@@ -24,6 +24,12 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_HEALTH" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
 
+    <!-- Restart the bridge after the watch reboots -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+    <!-- Vibrate for iPhone notifications mirrored to the watch -->
+    <uses-permission android:name="android.permission.VIBRATE" />
+
     <!-- Wear OS features -->
     <uses-feature android:name="android.hardware.type.watch" />
     <uses-feature android:name="android.hardware.bluetooth_le" android:required="true" />
@@ -52,6 +58,17 @@
             android:name=".BridgeService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice|health" />
+
+        <!-- BOOT_COMPLETED and MY_PACKAGE_REPLACED are protected system broadcasts,
+             so exporting the receiver doesn't let other apps trigger it. -->
+        <receiver
+            android:name=".BootReceiver"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
     </application>
 

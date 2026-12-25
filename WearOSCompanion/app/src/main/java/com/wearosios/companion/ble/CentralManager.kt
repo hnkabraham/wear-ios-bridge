@@ -27,7 +27,10 @@ import com.wearosios.companion.data.ContactSyncState
 import com.wearosios.companion.data.HealthAcknowledgement
 import com.wearosios.companion.data.WatchDataStore
 import com.wearosios.companion.security.EncryptionManager
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
@@ -41,6 +44,9 @@ class CentralManager(private val context: Context) {
 
     companion object {
         private const val TAG = "CentralManager"
+        private const val CONNECTION_TIMEOUT_MS = 30_000L
+        private const val HANDSHAKE_WRITE_ATTEMPTS = 4
+        private const val HANDSHAKE_WRITE_RETRY_MS = 300L
         private const val MAX_PENDING_PAYLOADS = 100
         private const val MAX_WRITE_ATTEMPTS = 3
 
@@ -97,8 +103,10 @@ class CentralManager(private val context: Context) {
     private val _healthImportStatus = MutableStateFlow("Waiting for iPhone")
     val healthImportStatus: StateFlow<String> = _healthImportStatus.asStateFlow()
 
-    private val _healthAcknowledgement = MutableStateFlow<HealthAcknowledgement?>(null)
-    val healthAcknowledgement: StateFlow<HealthAcknowledgement?> = _healthAcknowledgement.asStateFlow()
+    // A SharedFlow, not a StateFlow: acknowledgements that arrive back to back must each
+    // be delivered, while a StateFlow would conflate them and drop all but the last.
+    private val _healthAcknowledgement = MutableSharedFlow<HealthAcknowledgement>(extraBufferCapacity = 64)
+    val healthAcknowledgement: SharedFlow<HealthAcknowledgement> = _healthAcknowledgement.asSharedFlow()
 
     private val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
     private val bluetoothAdapter = bluetoothManager?.adapter
@@ -110,9 +118,22 @@ class CentralManager(private val context: Context) {
         if (_isScanning.value) stopScanning()
     }
 
+    // A connection that stalls before Ready (e.g. a GATT read that never succeeds)
+    // would otherwise sit in Connecting/PerformingKeyExchange forever, and
+    // connectToDevice() would keep ignoring new attempts for the same address.
+    private val connectionTimeout = Runnable {
+        when (_connectionState.value) {
+            ConnectionState.Connecting,
+            ConnectionState.Connected,
+            ConnectionState.PerformingKeyExchange -> failConnection("Connection to iPhone timed out")
+            else -> Unit
+        }
+    }
+
     private var bluetoothGatt: BluetoothGatt? = null
     private var connectedAddress: String? = null
     private var negotiatedMtu = 23
+    private var serviceCacheRefreshed = false
     private var handshakeCharacteristic: BluetoothGattCharacteristic? = null
     private var dataCharacteristic: BluetoothGattCharacteristic? = null
 
@@ -196,11 +217,30 @@ class CentralManager(private val context: Context) {
         closeGatt()
         resetTransport(clearPendingPayloads = false)
         connectedAddress = address
+        serviceCacheRefreshed = false
         _connectionState.value = ConnectionState.Connecting
+        armConnectionTimeout()
+        Log.d(TAG, "Connecting to iPhone $address")
         bluetoothGatt = device.connectGatt(context, false, gattCallback, BluetoothDevice.TRANSPORT_LE)
     }
 
+    private fun armConnectionTimeout() {
+        handler.removeCallbacks(connectionTimeout)
+        handler.postDelayed(connectionTimeout, CONNECTION_TIMEOUT_MS)
+    }
+
+    private fun failConnection(message: String) {
+        Log.e(TAG, message)
+        handler.removeCallbacks(connectionTimeout)
+        bluetoothGatt?.disconnect()
+        closeGatt()
+        connectedAddress = null
+        resetTransport(clearPendingPayloads = false)
+        _connectionState.value = ConnectionState.Error(message)
+    }
+
     fun disconnect() {
+        handler.removeCallbacks(connectionTimeout)
         bluetoothGatt?.disconnect()
         closeGatt()
         connectedAddress = null
@@ -209,6 +249,14 @@ class CentralManager(private val context: Context) {
     }
 
     fun isReady(): Boolean = _connectionState.value is ConnectionState.Ready
+
+    /** BluetoothGatt.refresh() is hidden but widely used to drop a stale service cache. */
+    private fun refreshServiceCache(gatt: BluetoothGatt): Boolean = try {
+        gatt.javaClass.getMethod("refresh").invoke(gatt) as? Boolean ?: false
+    } catch (e: ReflectiveOperationException) {
+        Log.w(TAG, "Could not refresh GATT cache", e)
+        false
+    }
 
     private fun closeGatt() {
         bluetoothGatt?.close()
@@ -232,7 +280,9 @@ class CentralManager(private val context: Context) {
 
     private val gattCallback = object : BluetoothGattCallback() {
         override fun onConnectionStateChange(gatt: BluetoothGatt, status: Int, newState: Int) {
+            Log.d(TAG, "GATT connection state=$newState status=$status")
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                handler.removeCallbacks(connectionTimeout)
                 _connectionState.value = ConnectionState.Error("Bluetooth connection failed ($status)")
                 closeGatt()
                 connectedAddress = null
@@ -247,6 +297,7 @@ class CentralManager(private val context: Context) {
                     if (!gatt.requestMtu(517)) gatt.discoverServices()
                 }
                 BluetoothProfile.STATE_DISCONNECTED -> {
+                    handler.removeCallbacks(connectionTimeout)
                     closeGatt()
                     resetTransport(clearPendingPayloads = false)
                     _connectionState.value = ConnectionState.Disconnected
@@ -269,20 +320,31 @@ class CentralManager(private val context: Context) {
             handshakeCharacteristic = service?.getCharacteristic(HANDSHAKE_CHAR_UUID)
             dataCharacteristic = service?.getCharacteristic(DATA_CHAR_UUID)
             if (handshakeCharacteristic == null || dataCharacteristic == null) {
-                _connectionState.value = ConnectionState.Error("WearOS Bridge service is missing")
+                // Android caches a bonded peer's GATT table. If it was cached while the
+                // iPhone app's service wasn't registered, refresh once and look again.
+                if (!serviceCacheRefreshed && refreshServiceCache(gatt)) {
+                    serviceCacheRefreshed = true
+                    Log.d(TAG, "Bridge service not in cached GATT table; refreshing")
+                    handler.postDelayed({ bluetoothGatt?.discoverServices() }, 600)
+                    return
+                }
+                failConnection("WearOS Bridge service is missing (is the iPhone app running?)")
                 return
             }
 
             if (gatt.device.bondState != BluetoothDevice.BOND_BONDED) {
+                Log.d(TAG, "Services found; waiting for Bluetooth pairing")
+                handler.removeCallbacks(connectionTimeout)
                 _connectionState.value = ConnectionState.AwaitingBond
                 return
             }
+            Log.d(TAG, "Services found; subscribing")
             subscribeToHandshake(gatt)
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
-                _connectionState.value = ConnectionState.Error("Could not enable bridge updates")
+                failConnection("Could not enable bridge updates (status $status)")
                 return
             }
 
@@ -311,9 +373,12 @@ class CentralManager(private val context: Context) {
             characteristic: BluetoothGattCharacteristic,
             status: Int
         ) {
-            if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == HANDSHAKE_CHAR_UUID) {
-                characteristic.value?.let(::handleKeyExchange)
+            if (characteristic.uuid != HANDSHAKE_CHAR_UUID) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                failConnection("Could not read iPhone security key (status $status)")
+                return
             }
+            characteristic.value?.let(::handleKeyExchange)
         }
 
         override fun onCharacteristicRead(
@@ -322,9 +387,12 @@ class CentralManager(private val context: Context) {
             value: ByteArray,
             status: Int
         ) {
-            if (status == BluetoothGatt.GATT_SUCCESS && characteristic.uuid == HANDSHAKE_CHAR_UUID) {
-                handleKeyExchange(value)
+            if (characteristic.uuid != HANDSHAKE_CHAR_UUID) return
+            if (status != BluetoothGatt.GATT_SUCCESS) {
+                failConnection("Could not read iPhone security key (status $status)")
+                return
             }
+            handleKeyExchange(value)
         }
 
         override fun onCharacteristicWrite(
@@ -350,6 +418,7 @@ class CentralManager(private val context: Context) {
         val gatt = bluetoothGatt ?: return
         if (gatt.device.address != address || gatt.device.bondState != BluetoothDevice.BOND_BONDED) return
         if (_connectionState.value is ConnectionState.AwaitingBond && handshakeCharacteristic != null) {
+            armConnectionTimeout()
             subscribeToHandshake(gatt)
         }
     }
@@ -384,6 +453,7 @@ class CentralManager(private val context: Context) {
 
     private fun initiateKeyExchange() {
         _connectionState.value = ConnectionState.PerformingKeyExchange
+        Log.d(TAG, "Reading iPhone security key")
         val characteristic = handshakeCharacteristic ?: return
         if (bluetoothGatt?.readCharacteristic(characteristic) != true) {
             _connectionState.value = ConnectionState.Error("Could not read iPhone security key")
@@ -393,6 +463,7 @@ class CentralManager(private val context: Context) {
     @Synchronized
     private fun handleKeyExchange(data: ByteArray) {
         if (handshakeWriteQueue.isNotEmpty()) return
+        Log.d(TAG, "Received iPhone security key (${data.size} bytes)")
         val peerPublicKey = encryptionManager.parseKeyExchangeMessage(data) ?: run {
             _connectionState.value = ConnectionState.Error("iPhone security key is invalid")
             return
@@ -417,13 +488,19 @@ class CentralManager(private val context: Context) {
     }
 
     @Synchronized
-    private fun writeNextHandshakeChunk() {
+    private fun writeNextHandshakeChunk(attempt: Int = 1) {
         val characteristic = handshakeCharacteristic ?: return
         val next = handshakeWriteQueue.peekFirst() ?: return
-        if (!writeCharacteristic(characteristic, next)) {
-            handshakeWriteQueue.clear()
-            _connectionState.value = ConnectionState.Error("Could not finish secure handshake")
+        if (writeCharacteristic(characteristic, next)) return
+        // The stack refuses a write while another GATT operation is still in flight;
+        // that clears within moments, so retry before failing the whole connection.
+        if (attempt < HANDSHAKE_WRITE_ATTEMPTS) {
+            Log.d(TAG, "Handshake write busy, retrying (attempt $attempt)")
+            handler.postDelayed({ writeNextHandshakeChunk(attempt + 1) }, HANDSHAKE_WRITE_RETRY_MS)
+            return
         }
+        handshakeWriteQueue.clear()
+        failConnection("Could not finish secure handshake")
     }
 
     @Synchronized
@@ -433,7 +510,7 @@ class CentralManager(private val context: Context) {
         }
         if (status != BluetoothGatt.GATT_SUCCESS) {
             handshakeWriteQueue.clear()
-            _connectionState.value = ConnectionState.Error("Secure handshake failed")
+            failConnection("Secure handshake failed (status $status)")
             return
         }
 
@@ -441,6 +518,8 @@ class CentralManager(private val context: Context) {
         if (handshakeWriteQueue.isNotEmpty()) {
             writeNextHandshakeChunk()
         } else {
+            handler.removeCallbacks(connectionTimeout)
+            Log.d(TAG, "Secure session ready")
             _connectionState.value = ConnectionState.Ready
             sendDeviceHello()
             flushPendingPayloads()
@@ -555,7 +634,9 @@ class CentralManager(private val context: Context) {
                 } else {
                     acknowledgement.message.ifBlank { "Apple Health import failed" }
                 }
-                _healthAcknowledgement.value = acknowledgement
+                if (!_healthAcknowledgement.tryEmit(acknowledgement)) {
+                    Log.w(TAG, "Dropped health acknowledgement ${acknowledgement.syncID}")
+                }
             }
             else -> Log.w(TAG, "Unknown iPhone message: ${json.optString("type")}")
         }
