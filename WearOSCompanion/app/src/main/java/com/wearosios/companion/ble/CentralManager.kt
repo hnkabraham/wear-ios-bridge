@@ -225,14 +225,17 @@ class CentralManager(private val context: Context) {
         dataCharacteristic = null
         negotiatedMtu = 23
         incomingFrameAssembler.reset()
-        synchronized(this) {
-            handshakeWriteQueue.clear()
-            outgoingDataQueue.clear()
-            currentOutgoingChunk = null
-            currentWriteAttempts = 0
-            if (clearPendingPayloads) pendingPayloads.clear()
-        }
+        clearOutgoingWrites()
+        if (clearPendingPayloads) synchronized(this) { pendingPayloads.clear() }
         encryptionManager.resetSession()
+    }
+
+    @Synchronized
+    private fun clearOutgoingWrites() {
+        handshakeWriteQueue.clear()
+        outgoingDataQueue.clear()
+        currentOutgoingChunk = null
+        currentWriteAttempts = 0
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -283,6 +286,17 @@ class CentralManager(private val context: Context) {
                 return
             }
             subscribeToHandshake(gatt)
+        }
+
+        // The link outlives the iPhone app: when the app restarts or republishes its service, the old
+        // subscriptions and session key are gone although Bluetooth never disconnected.
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            if (_connectionState.value !is ConnectionState.Ready) return
+            _connectionState.value = ConnectionState.Connected
+            clearOutgoingWrites()
+            if (!gatt.discoverServices()) {
+                _connectionState.value = ConnectionState.Error("Could not discover iPhone services")
+            }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {

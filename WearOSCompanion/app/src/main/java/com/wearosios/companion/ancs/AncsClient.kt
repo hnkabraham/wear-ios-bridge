@@ -130,6 +130,11 @@ class AncsClient(private val context: Context) {
             }
         }
 
+        // Turning Share System Notifications on or off adds or removes ANCS on a live connection.
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            gatt.discoverServices()
+        }
+
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 listener?.onAvailabilityChanged(false, "iPhone rejected notification subscription")

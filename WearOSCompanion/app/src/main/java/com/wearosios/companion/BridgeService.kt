@@ -298,6 +298,7 @@ class BridgeService : Service(), AncsClient.Listener {
                     CentralManager.ConnectionState.Ready -> {
                         handler.removeCallbacks(reconnectRunnable)
                         connectionAttemptInProgress = false
+                        healthEventsSentThisSession.clear()
                         centralManager.sendSystemShareStatus(_ancsState.value.enabled)
                         syncAllHealthMetrics()
                     }
