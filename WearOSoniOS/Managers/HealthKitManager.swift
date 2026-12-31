@@ -30,9 +30,12 @@ class HealthKitManager: ObservableObject {
 
     func recordReceivedMetric(type: Wearosios_HealthEvent.EventType, value: Double, date: Date) {
         DispatchQueue.main.async {
-            self.resetDashboardIfNeeded(for: date)
             self.syncStatus = .syncing
             self.errorMessage = nil
+
+            // The dashboard shows today; a late event from an earlier day must not replace its totals.
+            guard Calendar.current.isDateInToday(date) else { return }
+            self.resetDashboardIfNeeded(for: date)
 
             switch type {
             case .heartRate, .restingHeartRate:
