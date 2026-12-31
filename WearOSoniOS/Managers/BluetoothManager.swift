@@ -184,15 +184,9 @@ class BluetoothManager: NSObject, ObservableObject {
     func persistCurrentSession() {
         guard let id = activeDeviceID else { return }
         Task { @MainActor in
-            DataManager.shared.saveBridgeDevice(
-                id: id,
-                name: connectedWatchName,
-                modelName: connectedWatchModel,
-                manufacturer: nil,
-                firmwareVersion: nil,
-                batteryLevel: connectedWatchBatteryLevel ?? 0,
-                isConnected: isSecureSessionReady
-            )
+            // The watch's details were stored when it introduced itself. After a background relaunch only
+            // its ID is known here, so saving them again would replace them with placeholders.
+            DataManager.shared.updateBridgeDeviceConnection(id: id, isConnected: isSecureSessionReady)
         }
     }
 
