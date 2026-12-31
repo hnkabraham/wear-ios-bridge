@@ -22,6 +22,8 @@ class ContactsManager: NSObject, ObservableObject {
     private let dataManager = DataManager.shared
     private let onlyWithPhoneKey = "contactSyncOnlyWithPhone"
     private let maxContactsKey = "contactSyncMax"
+    // The watch that holds the last complete sync; missing while a full sync is unfinished.
+    private let syncedWatchKey = "contactSyncWatchID"
 
     // MARK: - State
     private var lastSyncTimestamp: Date?
@@ -127,6 +129,12 @@ class ContactsManager: NSObject, ObservableObject {
 
         print("🔄 Starting full contact sync...")
 
+        let watchID = BluetoothManager.shared.activeDeviceID?.uuidString
+        // The first batch makes the watch drop its old list, so a sync that stops halfway has to be repeated.
+        if watchID != nil {
+            UserDefaults.standard.removeObject(forKey: syncedWatchKey)
+        }
+
         do {
             // Fetch all contacts
             let contacts = Array(
@@ -171,6 +179,7 @@ class ContactsManager: NSObject, ObservableObject {
 
             // Save sync completion
             await saveSyncInfo()
+            UserDefaults.standard.set(watchID, forKey: syncedWatchKey)
 
             await MainActor.run {
                 self.lastSyncDate = Date()
@@ -200,6 +209,13 @@ class ContactsManager: NSObject, ObservableObject {
 
         guard !isSyncing else {
             print("⚠️ Sync already in progress")
+            return
+        }
+
+        // The stored contacts only say what the last watch received. A new or reinstalled watch has none.
+        if let watchID = BluetoothManager.shared.activeDeviceID?.uuidString,
+           watchID != UserDefaults.standard.string(forKey: syncedWatchKey) {
+            try await performFullSync()
             return
         }
 
