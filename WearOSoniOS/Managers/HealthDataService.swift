@@ -10,9 +10,10 @@ class HealthDataService: NSObject {
     private let healthKitManager: HealthKitManager
     private let deviceIDProvider: () -> UUID?
     var syncResultHandler: ((Wearosios_HealthEvent.EventType, String, Bool, String?) -> Void)?
-    private var recentHashes: Set<String> = []
+    // Oldest first, so that trimming never forgets an event that was only just imported.
+    private var recentHashes: [String] = []
     private var inFlightHashes: Set<String> = []
-    private var processedSyncIDs: Set<String>
+    private var processedSyncIDs: [String]
     private let stateLock = NSLock()
     private let maxHashes = 200
     private let maxProcessedSyncIDs = 500
@@ -20,7 +21,7 @@ class HealthDataService: NSObject {
     init(healthKitManager: HealthKitManager, deviceIDProvider: @escaping () -> UUID?) {
         self.healthKitManager = healthKitManager
         self.deviceIDProvider = deviceIDProvider
-        self.processedSyncIDs = Set(UserDefaults.standard.stringArray(forKey: "processedHealthSyncIDs") ?? [])
+        self.processedSyncIDs = UserDefaults.standard.stringArray(forKey: "processedHealthSyncIDs") ?? []
         super.init()
     }
 
@@ -130,17 +131,15 @@ class HealthDataService: NSObject {
         var processedIDsToPersist: [String]?
         stateLock.lock()
         inFlightHashes.remove(hash)
-        recentHashes.insert(hash)
-        if recentHashes.count > maxHashes {
-            recentHashes = Set(recentHashes.suffix(maxHashes))
+        if !recentHashes.contains(hash) {
+            recentHashes = (recentHashes + [hash]).suffix(maxHashes)
         }
 
         if !syncID.isEmpty {
-            processedSyncIDs.insert(syncID)
-            if processedSyncIDs.count > maxProcessedSyncIDs {
-                processedSyncIDs = Set(processedSyncIDs.suffix(maxProcessedSyncIDs))
+            if !processedSyncIDs.contains(syncID) {
+                processedSyncIDs = (processedSyncIDs + [syncID]).suffix(maxProcessedSyncIDs)
             }
-            processedIDsToPersist = Array(processedSyncIDs)
+            processedIDsToPersist = processedSyncIDs
         }
         stateLock.unlock()
 

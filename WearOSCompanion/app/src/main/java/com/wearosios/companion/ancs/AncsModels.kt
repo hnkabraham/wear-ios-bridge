@@ -1,5 +1,12 @@
 package com.wearosios.companion.ancs
 
+import java.time.DateTimeException
+import java.time.LocalDateTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
+
+private val ANCS_DATE_FORMAT: DateTimeFormatter = DateTimeFormatter.ofPattern("yyyyMMdd'T'HHmmss")
+
 data class AncsNotification(
     val uid: Int,
     val event: NotificationEvent,
@@ -11,7 +18,14 @@ data class AncsNotification(
     val date: String = "",
     val positiveActionLabel: String = "",
     val negativeActionLabel: String = ""
-)
+) {
+    /** When the iPhone posted the notification, or null if it did not send a usable date. */
+    fun postedAtMillis(zone: ZoneId = ZoneId.systemDefault()): Long? = try {
+        LocalDateTime.parse(date, ANCS_DATE_FORMAT).atZone(zone).toInstant().toEpochMilli()
+    } catch (e: DateTimeException) {
+        null
+    }
+}
 
 enum class NotificationEvent {
     ADDED,

@@ -184,15 +184,9 @@ class BluetoothManager: NSObject, ObservableObject {
     func persistCurrentSession() {
         guard let id = activeDeviceID else { return }
         Task { @MainActor in
-            DataManager.shared.saveBridgeDevice(
-                id: id,
-                name: connectedWatchName,
-                modelName: connectedWatchModel,
-                manufacturer: nil,
-                firmwareVersion: nil,
-                batteryLevel: connectedWatchBatteryLevel ?? 0,
-                isConnected: isSecureSessionReady
-            )
+            // The watch's details were stored when it introduced itself. After a background relaunch only
+            // its ID is known here, so saving them again would replace them with placeholders.
+            DataManager.shared.updateBridgeDeviceConnection(id: id, isConnected: isSecureSessionReady)
         }
     }
 
@@ -201,12 +195,23 @@ class BluetoothManager: NSObject, ObservableObject {
             disconnect(from: connectedDevice)
         }
 
-        let previousDeviceID = activeDeviceID
         peripheralManager.stopAdvertising()
         peripheralManager.removeAllServices()
         handshakeCharacteristic = nil
         dataCharacteristic = nil
         isPeripheralServiceRegistered = false
+        isAdvertising = false
+        endWatchSession()
+        connectionStatus = "Restarting bridge..."
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            self?.startAdvertising()
+            self?.connectionStatus = "Waiting for watch"
+        }
+    }
+
+    private func endWatchSession() {
+        let previousDeviceID = activeDeviceID
         centralSubscriptions.removeAll()
         serverUpdateQueue.removeAll(keepingCapacity: true)
         serverUpdateIndex = 0
@@ -214,23 +219,16 @@ class BluetoothManager: NSObject, ObservableObject {
         incomingHandshakeAssembler.reset()
         EncryptionManager.shared.resetSession()
 
-        isAdvertising = false
         isWatchCentralConnected = false
         isSecureSessionReady = false
         activeDeviceID = nil
         connectedWatchBatteryLevel = nil
-        connectionStatus = "Restarting bridge..."
         ANCSManager.shared.updateSystemShareStatus(false)
 
         if let previousDeviceID {
             Task { @MainActor in
                 DataManager.shared.updateBridgeDeviceConnection(id: previousDeviceID, isConnected: false)
             }
-        }
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
-            self?.startAdvertising()
-            self?.connectionStatus = "Waiting for watch"
         }
     }
     
@@ -572,6 +570,9 @@ extension BluetoothManager: CBPeripheralManagerDelegate {
             isPeripheralServiceRegistered = false
             handshakeCharacteristic = nil
             dataCharacteristic = nil
+            // Every central is gone now; don't rely on didUnsubscribeFrom being called for them.
+            endWatchSession()
+            connectionStatus = "Disconnected"
         case .unauthorized:
             errorMessage = "Bluetooth access is not authorized."
         case .unsupported:
@@ -621,6 +622,10 @@ extension BluetoothManager: CBPeripheralManagerDelegate {
             // The session key is kept in the Keychain so a relaunched app can keep talking to a
             // watch that never disconnected; without this every outbound send throws noSession.
             isSecureSessionReady = EncryptionManager.shared.hasSharedSecret()
+            if isSecureSessionReady {
+                // The watch only introduces itself after a handshake, which is not repeated here.
+                activeDeviceID = UserDefaults.standard.string(forKey: "lastBridgeWatchID").flatMap(UUID.init(uuidString:))
+            }
             connectionStatus = isSecureSessionReady ? "Connected securely" : "Securing watch connection..."
         }
         AppLogger.event("Restored peripheral service with \(centralSubscriptions.count) subscribed central(s)", category: .bluetooth)

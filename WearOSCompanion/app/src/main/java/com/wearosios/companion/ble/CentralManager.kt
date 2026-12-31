@@ -27,8 +27,11 @@ import com.wearosios.companion.data.ContactSyncState
 import com.wearosios.companion.data.HealthAcknowledgement
 import com.wearosios.companion.data.WatchDataStore
 import com.wearosios.companion.security.EncryptionManager
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -97,8 +100,10 @@ class CentralManager(private val context: Context) {
     private val _healthImportStatus = MutableStateFlow("Waiting for iPhone")
     val healthImportStatus: StateFlow<String> = _healthImportStatus.asStateFlow()
 
-    private val _healthAcknowledgement = MutableStateFlow<HealthAcknowledgement?>(null)
-    val healthAcknowledgement: StateFlow<HealthAcknowledgement?> = _healthAcknowledgement.asStateFlow()
+    // Every acknowledgement matters, and a StateFlow drops all but the latest when several metrics
+    // are acknowledged back to back.
+    private val _healthAcknowledgements = MutableSharedFlow<HealthAcknowledgement>(extraBufferCapacity = 64)
+    val healthAcknowledgements: SharedFlow<HealthAcknowledgement> = _healthAcknowledgements.asSharedFlow()
 
     private val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
     private val bluetoothAdapter = bluetoothManager?.adapter
@@ -220,14 +225,20 @@ class CentralManager(private val context: Context) {
         dataCharacteristic = null
         negotiatedMtu = 23
         incomingFrameAssembler.reset()
-        synchronized(this) {
-            handshakeWriteQueue.clear()
-            outgoingDataQueue.clear()
-            currentOutgoingChunk = null
-            currentWriteAttempts = 0
-            if (clearPendingPayloads) pendingPayloads.clear()
-        }
+        clearOutgoingWrites()
+        if (clearPendingPayloads) synchronized(this) { pendingPayloads.clear() }
         encryptionManager.resetSession()
+        // The iPhone cannot report a call or track ending while disconnected.
+        _callState.value = null
+        _mediaState.value = null
+    }
+
+    @Synchronized
+    private fun clearOutgoingWrites() {
+        handshakeWriteQueue.clear()
+        outgoingDataQueue.clear()
+        currentOutgoingChunk = null
+        currentWriteAttempts = 0
     }
 
     private val gattCallback = object : BluetoothGattCallback() {
@@ -278,6 +289,17 @@ class CentralManager(private val context: Context) {
                 return
             }
             subscribeToHandshake(gatt)
+        }
+
+        // The link outlives the iPhone app: when the app restarts or republishes its service, the old
+        // subscriptions and session key are gone although Bluetooth never disconnected.
+        override fun onServiceChanged(gatt: BluetoothGatt) {
+            if (_connectionState.value !is ConnectionState.Ready) return
+            _connectionState.value = ConnectionState.Connected
+            clearOutgoingWrites()
+            if (!gatt.discoverServices()) {
+                _connectionState.value = ConnectionState.Error("Could not discover iPhone services")
+            }
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
@@ -555,7 +577,7 @@ class CentralManager(private val context: Context) {
                 } else {
                     acknowledgement.message.ifBlank { "Apple Health import failed" }
                 }
-                _healthAcknowledgement.value = acknowledgement
+                _healthAcknowledgements.tryEmit(acknowledgement)
             }
             else -> Log.w(TAG, "Unknown iPhone message: ${json.optString("type")}")
         }
@@ -565,11 +587,13 @@ class CentralManager(private val context: Context) {
         return sendPayload(json.toString().toByteArray(Charsets.UTF_8), json.optString("type"))
     }
 
+    private fun canTransmit(): Boolean =
+        _connectionState.value is ConnectionState.Ready && dataCharacteristic != null &&
+            encryptionManager.encryptionEnabled.value
+
     @Synchronized
     private fun sendPayload(rawData: ByteArray, label: String): Boolean {
-        if (_connectionState.value !is ConnectionState.Ready || dataCharacteristic == null ||
-            !encryptionManager.encryptionEnabled.value
-        ) {
+        if (!canTransmit()) {
             if (pendingPayloads.size >= MAX_PENDING_PAYLOADS) pendingPayloads.removeFirst()
             pendingPayloads.addLast(PendingPayload(rawData, label))
             return true
@@ -586,7 +610,9 @@ class CentralManager(private val context: Context) {
 
     @Synchronized
     private fun flushPendingPayloads() {
-        while (pendingPayloads.isNotEmpty()) {
+        // sendPayload() re-queues while the link is down, so without this check a connection lost
+        // mid-flush would cycle the same payloads forever while holding the lock.
+        while (pendingPayloads.isNotEmpty() && canTransmit()) {
             val pending = pendingPayloads.removeFirst()
             if (!sendPayload(pending.data, pending.label)) {
                 pendingPayloads.addFirst(pending)

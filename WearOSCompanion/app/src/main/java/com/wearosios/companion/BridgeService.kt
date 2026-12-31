@@ -26,7 +26,12 @@ import com.wearosios.companion.ble.CentralManager
 import com.wearosios.companion.data.AncsState
 import com.wearosios.companion.data.HealthAcknowledgement
 import com.wearosios.companion.data.WatchHealthState
+import com.wearosios.companion.health.DailyBaseline
+import com.wearosios.companion.health.DailyReading
 import com.wearosios.companion.health.HealthServicesManager
+import com.wearosios.companion.health.HeartRateReading
+import com.wearosios.companion.health.belongsToBaselineDay
+import com.wearosios.companion.health.unsyncedDelta
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -195,7 +200,7 @@ class BridgeService : Service(), AncsClient.Listener {
             title = notification.title,
             message = notification.message,
             category = notification.category.name.lowercase(),
-            timestamp = System.currentTimeMillis()
+            timestamp = notification.postedAtMillis() ?: System.currentTimeMillis()
         )
         if (notification.appIdentifier.isNotBlank()) centralManager.requestIcon(notification.appIdentifier)
     }
@@ -237,8 +242,14 @@ class BridgeService : Service(), AncsClient.Listener {
             return
         }
         handler.removeCallbacks(reconnectRunnable)
-        _connectionStatus.value = "Looking for iPhone..."
         centralManager.startScanning()
+        if (centralManager.isScanning.value) {
+            _connectionStatus.value = "Looking for iPhone..."
+        } else {
+            // Bluetooth is off. Repeating the same error state emits nothing, so the retry has to be
+            // scheduled here or the bridge stays disconnected after Bluetooth comes back.
+            scheduleReconnect(5_000)
+        }
     }
 
     private fun scheduleReconnect(delayMillis: Long = 3_000) {
@@ -287,6 +298,7 @@ class BridgeService : Service(), AncsClient.Listener {
                     CentralManager.ConnectionState.Ready -> {
                         handler.removeCallbacks(reconnectRunnable)
                         connectionAttemptInProgress = false
+                        healthEventsSentThisSession.clear()
                         centralManager.sendSystemShareStatus(_ancsState.value.enabled)
                         syncAllHealthMetrics()
                     }
@@ -310,27 +322,27 @@ class BridgeService : Service(), AncsClient.Listener {
         }
 
         serviceScope.launch {
-            healthServicesManager.stepsFlow.collect { value ->
-                _healthState.value = _healthState.value.copy(steps = value)
-                syncCumulativeMetric("steps", value, HealthData.HealthEvent.EventType.STEP_COUNT)
+            healthServicesManager.stepsFlow.collect { reading ->
+                _healthState.value = _healthState.value.copy(steps = reading.value)
+                syncCumulativeMetric("steps", reading, HealthData.HealthEvent.EventType.STEP_COUNT)
             }
         }
         serviceScope.launch {
-            healthServicesManager.caloriesFlow.collect { value ->
-                _healthState.value = _healthState.value.copy(calories = value)
-                syncCumulativeMetric("calories", value, HealthData.HealthEvent.EventType.CALORIES)
+            healthServicesManager.caloriesFlow.collect { reading ->
+                _healthState.value = _healthState.value.copy(calories = reading.value)
+                syncCumulativeMetric("calories", reading, HealthData.HealthEvent.EventType.CALORIES)
             }
         }
         serviceScope.launch {
-            healthServicesManager.distanceFlow.collect { value ->
-                _healthState.value = _healthState.value.copy(distanceMeters = value)
-                syncCumulativeMetric("distance", value, HealthData.HealthEvent.EventType.DISTANCE)
+            healthServicesManager.distanceFlow.collect { reading ->
+                _healthState.value = _healthState.value.copy(distanceMeters = reading.value)
+                syncCumulativeMetric("distance", reading, HealthData.HealthEvent.EventType.DISTANCE)
             }
         }
         serviceScope.launch {
-            healthServicesManager.heartRateFlow.collect { value ->
-                _healthState.value = _healthState.value.copy(heartRate = value)
-                syncHeartRate(value)
+            healthServicesManager.heartRateFlow.collect { reading ->
+                _healthState.value = _healthState.value.copy(heartRate = reading.bpm)
+                syncHeartRate(reading)
             }
         }
         serviceScope.launch {
@@ -339,23 +351,18 @@ class BridgeService : Service(), AncsClient.Listener {
             }
         }
         serviceScope.launch {
-            centralManager.healthAcknowledgement.collect { acknowledgement ->
-                acknowledgement?.let(::handleHealthAcknowledgement)
-            }
+            centralManager.healthAcknowledgements.collect(::handleHealthAcknowledgement)
         }
     }
 
     private fun syncAllHealthMetrics() {
-        val state = _healthState.value
-        syncCumulativeMetric("steps", state.steps, HealthData.HealthEvent.EventType.STEP_COUNT)
-        syncCumulativeMetric("calories", state.calories, HealthData.HealthEvent.EventType.CALORIES)
-        syncCumulativeMetric("distance", state.distanceMeters, HealthData.HealthEvent.EventType.DISTANCE)
-        syncHeartRate(state.heartRate, force = true)
+        CUMULATIVE_METRIC_KEYS.forEach(::syncCurrentCumulativeMetric)
+        syncHeartRate(healthServicesManager.heartRateFlow.value, force = true)
     }
 
     private fun syncCumulativeMetric(
         key: String,
-        currentValue: Double,
+        reading: DailyReading,
         eventType: HealthData.HealthEvent.EventType
     ) {
         if (!centralManager.isReady()) return
@@ -364,11 +371,15 @@ class BridgeService : Service(), AncsClient.Listener {
             sendPendingHealthEvent(pending)
             return
         }
-        if (currentValue <= 0) return
 
-        val today = LocalDate.now().toString()
-        if (preferences.getString("sync_day", null) != today) {
-            val editor = preferences.edit().putString("sync_day", today)
+        val baseline = DailyBaseline(
+            day = preferences.getString("sync_day", null),
+            value = preferences.getString("${key}_value", null)?.toDoubleOrNull() ?: 0.0,
+            timestampMillis = preferences.getLong("${key}_timestamp", -1).takeIf { it >= 0 }
+        )
+        val delta = unsyncedDelta(reading, baseline, System.currentTimeMillis(), ZoneId.systemDefault()) ?: return
+        if (delta.startsNewDay) {
+            val editor = preferences.edit().putString("sync_day", reading.day.toString())
             CUMULATIVE_METRIC_KEYS.forEach { metricKey ->
                 editor.remove("${metricKey}_value")
                 editor.remove("${metricKey}_timestamp")
@@ -376,41 +387,36 @@ class BridgeService : Service(), AncsClient.Listener {
             editor.apply()
         }
 
-        val previous = preferences.getString("${key}_value", null)?.toDoubleOrNull() ?: 0.0
-        val delta = if (currentValue >= previous) currentValue - previous else currentValue
-        if (delta <= 0) return
-
-        val now = System.currentTimeMillis()
-        val start = preferences.getLong("${key}_timestamp", startOfTodayMillis())
         val pending = PendingHealthEvent(
             key = key,
             syncID = UUID.randomUUID().toString(),
             eventType = eventType,
-            value = delta,
-            targetValue = currentValue,
-            startTimestampMillis = start,
-            endTimestampMillis = now,
-            timestampMillis = now
+            value = delta.value,
+            targetValue = reading.value,
+            startTimestampMillis = delta.startTimestampMillis,
+            endTimestampMillis = delta.endTimestampMillis,
+            timestampMillis = delta.endTimestampMillis
         )
         persistPendingHealthEvent(preferences, pending)
         sendPendingHealthEvent(pending)
     }
 
-    private fun syncHeartRate(value: Double, force: Boolean = false) {
-        if (!centralManager.isReady() || value !in 20.0..240.0) return
-        val now = System.currentTimeMillis()
-        if (!force && abs(value - lastHeartRateSent) < 1 && now - lastHeartRateTimestamp < 60_000) return
+    private fun syncHeartRate(reading: HeartRateReading, force: Boolean = false) {
+        val value = reading.bpm
+        val measuredAt = reading.timestampMillis
+        if (!centralManager.isReady() || value !in 20.0..240.0 || measuredAt == lastHeartRateTimestamp) return
+        if (!force && abs(value - lastHeartRateSent) < 1 && measuredAt - lastHeartRateTimestamp < 60_000) return
         if (centralManager.sendHealthEvent(
                 HealthData.HealthEvent.EventType.HEART_RATE,
                 value,
-                now,
-                now,
-                now,
+                measuredAt,
+                measuredAt,
+                measuredAt,
                 UUID.randomUUID().toString()
             )
         ) {
             lastHeartRateSent = value
-            lastHeartRateTimestamp = now
+            lastHeartRateTimestamp = measuredAt
             _healthState.value = _healthState.value.copy(status = "Sent to iPhone")
         }
     }
@@ -447,20 +453,28 @@ class BridgeService : Service(), AncsClient.Listener {
             return
         }
 
-        preferences.edit()
-            .putString("${pending.key}_value", pending.targetValue.toString())
-            .putLong("${pending.key}_timestamp", pending.endTimestampMillis)
-            .apply()
+        // An event left over from an earlier day must not become the starting point for today.
+        if (belongsToBaselineDay(
+                pending.startTimestampMillis,
+                preferences.getString("sync_day", null),
+                ZoneId.systemDefault()
+            )
+        ) {
+            preferences.edit()
+                .putString("${pending.key}_value", pending.targetValue.toString())
+                .putLong("${pending.key}_timestamp", pending.endTimestampMillis)
+                .apply()
+        }
         _healthState.value = _healthState.value.copy(status = "Saved to Apple Health")
         syncCurrentCumulativeMetric(pending.key)
     }
 
     private fun syncCurrentCumulativeMetric(key: String) {
-        val state = _healthState.value
+        val health = healthServicesManager
         when (key) {
-            "steps" -> syncCumulativeMetric(key, state.steps, HealthData.HealthEvent.EventType.STEP_COUNT)
-            "calories" -> syncCumulativeMetric(key, state.calories, HealthData.HealthEvent.EventType.CALORIES)
-            "distance" -> syncCumulativeMetric(key, state.distanceMeters, HealthData.HealthEvent.EventType.DISTANCE)
+            "steps" -> syncCumulativeMetric(key, health.stepsFlow.value, HealthData.HealthEvent.EventType.STEP_COUNT)
+            "calories" -> syncCumulativeMetric(key, health.caloriesFlow.value, HealthData.HealthEvent.EventType.CALORIES)
+            "distance" -> syncCumulativeMetric(key, health.distanceFlow.value, HealthData.HealthEvent.EventType.DISTANCE)
         }
     }
 
