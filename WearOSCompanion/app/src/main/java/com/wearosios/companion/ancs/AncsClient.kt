@@ -52,6 +52,8 @@ class AncsClient(private val context: Context) {
     var listener: Listener? = null
     private var bluetoothGatt: BluetoothGatt? = null
     private var subscriptionStage: SubscriptionStage? = null
+    private var restartSubscription = false
+    private var subscriptionAttempts = 0
     private val pendingMetadata = mutableMapOf<Int, NotificationMetadata>()
     private val requestQueue = ArrayDeque<Int>()
     private var activeRequestUID: Int? = null
@@ -112,25 +114,7 @@ class AncsClient(private val context: Context) {
                 listener?.onAvailabilityChanged(false, "Could not inspect iPhone notification service")
                 return
             }
-            val service = gatt.getService(ANCS_SERVICE_UUID)
-            if (service == null) {
-                listener?.onAvailabilityChanged(
-                    false,
-                    "Enable Share System Notifications for this watch in iPhone Bluetooth settings"
-                )
-                return
-            }
-
-            val notificationSource = service.getCharacteristic(NOTIFICATION_SOURCE_UUID)
-            val dataSource = service.getCharacteristic(DATA_SOURCE_UUID)
-            val controlPoint = service.getCharacteristic(CONTROL_POINT_UUID)
-            if (notificationSource == null || dataSource == null || controlPoint == null) {
-                listener?.onAvailabilityChanged(false, "iPhone notification service is incomplete")
-                return
-            }
-            if (!subscribe(gatt, notificationSource, SubscriptionStage.NOTIFICATION_SOURCE)) {
-                listener?.onAvailabilityChanged(false, "Could not subscribe to iPhone notifications")
-            }
+            startSubscription(gatt)
         }
 
         // Turning Share System Notifications on or off adds or removes ANCS on a live connection.
@@ -139,6 +123,12 @@ class AncsClient(private val context: Context) {
         }
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
+            if (restartSubscription) {
+                restartSubscription = false
+                subscriptionStage = null
+                startSubscription(gatt)
+                return
+            }
             if (status != BluetoothGatt.GATT_SUCCESS) {
                 subscriptionStage = null
                 listener?.onAvailabilityChanged(false, "iPhone rejected notification subscription")
@@ -189,6 +179,48 @@ class AncsClient(private val context: Context) {
     private fun handleControlPointWriteFailure() {
         resetActiveResponse()
         requestNextNotification()
+    }
+
+    private fun startSubscription(gatt: BluetoothGatt) {
+        if (subscriptionStage != null) {
+            // Services changed while a subscription was being written. A second write would be refused,
+            // so start over with the new services once the first one has finished.
+            restartSubscription = true
+            return
+        }
+
+        val service = gatt.getService(ANCS_SERVICE_UUID)
+        if (service == null) {
+            listener?.onAvailabilityChanged(
+                false,
+                "Enable Share System Notifications for this watch in iPhone Bluetooth settings"
+            )
+            return
+        }
+
+        val notificationSource = service.getCharacteristic(NOTIFICATION_SOURCE_UUID)
+        val dataSource = service.getCharacteristic(DATA_SOURCE_UUID)
+        val controlPoint = service.getCharacteristic(CONTROL_POINT_UUID)
+        if (notificationSource == null || dataSource == null || controlPoint == null) {
+            listener?.onAvailabilityChanged(false, "iPhone notification service is incomplete")
+            return
+        }
+        if (subscribe(gatt, notificationSource, SubscriptionStage.NOTIFICATION_SOURCE)) {
+            subscriptionAttempts = 0
+            return
+        }
+
+        subscriptionAttempts += 1
+        if (subscriptionAttempts < MAX_REQUEST_ATTEMPTS) {
+            // On a live connection a notification request may still be running.
+            handler.postDelayed(
+                { if (gatt === bluetoothGatt) startSubscription(gatt) },
+                REQUEST_RETRY_DELAY_MILLIS
+            )
+        } else {
+            subscriptionAttempts = 0
+            listener?.onAvailabilityChanged(false, "Could not subscribe to iPhone notifications")
+        }
     }
 
     private fun subscribe(
@@ -399,6 +431,8 @@ class AncsClient(private val context: Context) {
     @Synchronized
     private fun resetParser() {
         subscriptionStage = null
+        restartSubscription = false
+        subscriptionAttempts = 0
         requestAttempts = 0
         pendingMetadata.clear()
         requestQueue.clear()
