@@ -242,8 +242,14 @@ class BridgeService : Service(), AncsClient.Listener {
             return
         }
         handler.removeCallbacks(reconnectRunnable)
-        _connectionStatus.value = "Looking for iPhone..."
         centralManager.startScanning()
+        if (centralManager.isScanning.value) {
+            _connectionStatus.value = "Looking for iPhone..."
+        } else {
+            // Bluetooth is off. Repeating the same error state emits nothing, so the retry has to be
+            // scheduled here or the bridge stays disconnected after Bluetooth comes back.
+            scheduleReconnect(5_000)
+        }
     }
 
     private fun scheduleReconnect(delayMillis: Long = 3_000) {
