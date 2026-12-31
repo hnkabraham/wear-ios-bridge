@@ -565,11 +565,13 @@ class CentralManager(private val context: Context) {
         return sendPayload(json.toString().toByteArray(Charsets.UTF_8), json.optString("type"))
     }
 
+    private fun canTransmit(): Boolean =
+        _connectionState.value is ConnectionState.Ready && dataCharacteristic != null &&
+            encryptionManager.encryptionEnabled.value
+
     @Synchronized
     private fun sendPayload(rawData: ByteArray, label: String): Boolean {
-        if (_connectionState.value !is ConnectionState.Ready || dataCharacteristic == null ||
-            !encryptionManager.encryptionEnabled.value
-        ) {
+        if (!canTransmit()) {
             if (pendingPayloads.size >= MAX_PENDING_PAYLOADS) pendingPayloads.removeFirst()
             pendingPayloads.addLast(PendingPayload(rawData, label))
             return true
@@ -586,7 +588,9 @@ class CentralManager(private val context: Context) {
 
     @Synchronized
     private fun flushPendingPayloads() {
-        while (pendingPayloads.isNotEmpty()) {
+        // sendPayload() re-queues while the link is down, so without this check a connection lost
+        // mid-flush would cycle the same payloads forever while holding the lock.
+        while (pendingPayloads.isNotEmpty() && canTransmit()) {
             val pending = pendingPayloads.removeFirst()
             if (!sendPayload(pending.data, pending.label)) {
                 pendingPayloads.addFirst(pending)
