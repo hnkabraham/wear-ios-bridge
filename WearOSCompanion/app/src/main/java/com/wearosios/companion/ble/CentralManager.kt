@@ -228,6 +228,9 @@ class CentralManager(private val context: Context) {
         clearOutgoingWrites()
         if (clearPendingPayloads) synchronized(this) { pendingPayloads.clear() }
         encryptionManager.resetSession()
+        // The iPhone cannot report a call or track ending while disconnected.
+        _callState.value = null
+        _mediaState.value = null
     }
 
     @Synchronized
