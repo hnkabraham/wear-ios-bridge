@@ -25,6 +25,12 @@ struct WearOSoniOSApp: App {
 
     @Environment(\.scenePhase) private var scenePhase
 
+    @MainActor
+    init() {
+        // iOS can relaunch the app for Bluetooth without showing any view, so storage can't wait for ContentView.
+        DataManager.shared.configure(modelContext: sharedModelContainer.mainContext)
+    }
+
     var body: some Scene {
         WindowGroup {
             ContentView()
@@ -62,6 +68,9 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         didFinishLaunchingWithOptions launchOptions: [UIApplication.LaunchOptionsKey : Any]? = nil
     ) -> Bool {
         print("🚀 App launched")
+
+        // Restored Bluetooth connections are only handed back if the managers exist at launch.
+        _ = BluetoothManager.shared
 
         // Start observers before their settings screens are opened.
         _ = NotificationManager.shared
