@@ -344,9 +344,7 @@ class BridgeService : Service(), AncsClient.Listener {
             }
         }
         serviceScope.launch {
-            centralManager.healthAcknowledgement.collect { acknowledgement ->
-                acknowledgement?.let(::handleHealthAcknowledgement)
-            }
+            centralManager.healthAcknowledgements.collect(::handleHealthAcknowledgement)
         }
     }
 

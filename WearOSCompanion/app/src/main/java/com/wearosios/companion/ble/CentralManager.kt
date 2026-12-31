@@ -27,8 +27,11 @@ import com.wearosios.companion.data.ContactSyncState
 import com.wearosios.companion.data.HealthAcknowledgement
 import com.wearosios.companion.data.WatchDataStore
 import com.wearosios.companion.security.EncryptionManager
+import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
@@ -97,8 +100,10 @@ class CentralManager(private val context: Context) {
     private val _healthImportStatus = MutableStateFlow("Waiting for iPhone")
     val healthImportStatus: StateFlow<String> = _healthImportStatus.asStateFlow()
 
-    private val _healthAcknowledgement = MutableStateFlow<HealthAcknowledgement?>(null)
-    val healthAcknowledgement: StateFlow<HealthAcknowledgement?> = _healthAcknowledgement.asStateFlow()
+    // Every acknowledgement matters, and a StateFlow drops all but the latest when several metrics
+    // are acknowledged back to back.
+    private val _healthAcknowledgements = MutableSharedFlow<HealthAcknowledgement>(extraBufferCapacity = 64)
+    val healthAcknowledgements: SharedFlow<HealthAcknowledgement> = _healthAcknowledgements.asSharedFlow()
 
     private val bluetoothManager = context.getSystemService(BluetoothManager::class.java)
     private val bluetoothAdapter = bluetoothManager?.adapter
@@ -555,7 +560,7 @@ class CentralManager(private val context: Context) {
                 } else {
                     acknowledgement.message.ifBlank { "Apple Health import failed" }
                 }
-                _healthAcknowledgement.value = acknowledgement
+                _healthAcknowledgements.tryEmit(acknowledgement)
             }
             else -> Log.w(TAG, "Unknown iPhone message: ${json.optString("type")}")
         }
