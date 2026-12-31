@@ -200,7 +200,7 @@ class BridgeService : Service(), AncsClient.Listener {
             title = notification.title,
             message = notification.message,
             category = notification.category.name.lowercase(),
-            timestamp = System.currentTimeMillis()
+            timestamp = notification.postedAtMillis() ?: System.currentTimeMillis()
         )
         if (notification.appIdentifier.isNotBlank()) centralManager.requestIcon(notification.appIdentifier)
     }

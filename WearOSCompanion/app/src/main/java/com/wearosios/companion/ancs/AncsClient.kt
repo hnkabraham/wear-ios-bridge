@@ -25,6 +25,8 @@ class AncsClient(private val context: Context) {
         private const val EVENT_FLAG_POSITIVE_ACTION = 1 shl 3
         private const val EVENT_FLAG_NEGATIVE_ACTION = 1 shl 4
         private const val ATTRIBUTE_REQUEST_TIMEOUT_MILLIS = 5_000L
+        private const val MAX_REQUEST_ATTEMPTS = 3
+        private const val REQUEST_RETRY_DELAY_MILLIS = 250L
 
         val ANCS_SERVICE_UUID: UUID = UUID.fromString("7905F431-B5CE-4E99-A40F-4B1E122D00D0")
         val NOTIFICATION_SOURCE_UUID: UUID = UUID.fromString("9FBF120D-6301-42D9-8C58-25E699A21DBD")
@@ -53,6 +55,7 @@ class AncsClient(private val context: Context) {
     private val pendingMetadata = mutableMapOf<Int, NotificationMetadata>()
     private val requestQueue = ArrayDeque<Int>()
     private var activeRequestUID: Int? = null
+    private var requestAttempts = 0
     private var activeExpectedAttributes: Set<Int> = emptySet()
     private val responseBuffer = ByteArrayOutputStream()
     private val responseAttributes = mutableMapOf<Int, String>()
@@ -137,6 +140,7 @@ class AncsClient(private val context: Context) {
 
         override fun onDescriptorWrite(gatt: BluetoothGatt, descriptor: BluetoothGattDescriptor, status: Int) {
             if (status != BluetoothGatt.GATT_SUCCESS) {
+                subscriptionStage = null
                 listener?.onAvailabilityChanged(false, "iPhone rejected notification subscription")
                 return
             }
@@ -195,7 +199,7 @@ class AncsClient(private val context: Context) {
         if (!gatt.setCharacteristicNotification(characteristic, true)) return false
         val descriptor = characteristic.getDescriptor(CLIENT_CONFIG_DESCRIPTOR) ?: return false
         subscriptionStage = stage
-        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             gatt.writeDescriptor(descriptor, BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE) ==
                 BluetoothStatusCodes.SUCCESS
         } else {
@@ -204,6 +208,8 @@ class AncsClient(private val context: Context) {
             @Suppress("DEPRECATION")
             gatt.writeDescriptor(descriptor)
         }
+        if (!started) subscriptionStage = null
+        return started
     }
 
     private fun handleUpdate(uuid: UUID, data: ByteArray) {
@@ -239,6 +245,9 @@ class AncsClient(private val context: Context) {
 
     @Synchronized
     private fun requestNextNotification() {
+        // iOS announces existing notifications as soon as the first subscription succeeds, but details
+        // can only be requested and received once the data source subscription is done too.
+        if (subscriptionStage != null) return
         if (activeRequestUID != null || requestQueue.isEmpty()) return
         val uid = requestQueue.removeFirst()
         val controlPoint = bluetoothGatt
@@ -252,8 +261,18 @@ class AncsClient(private val context: Context) {
         val command = buildAttributeRequest(uid, flags)
         if (!writeCharacteristic(controlPoint, command)) {
             activeRequestUID = null
-            requestNextNotification()
+            requestAttempts += 1
+            if (requestAttempts < MAX_REQUEST_ATTEMPTS) {
+                // Another GATT operation is still running, for example a notification action.
+                requestQueue.addFirst(uid)
+                handler.postDelayed({ requestNextNotification() }, REQUEST_RETRY_DELAY_MILLIS)
+            } else {
+                requestAttempts = 0
+                pendingMetadata.remove(uid)
+                requestNextNotification()
+            }
         } else {
+            requestAttempts = 0
             armRequestTimeout(uid)
         }
     }
@@ -380,6 +399,7 @@ class AncsClient(private val context: Context) {
     @Synchronized
     private fun resetParser() {
         subscriptionStage = null
+        requestAttempts = 0
         pendingMetadata.clear()
         requestQueue.clear()
         resetActiveResponse()
