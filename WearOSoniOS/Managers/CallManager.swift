@@ -145,6 +145,7 @@ class CallManager: NSObject, ObservableObject {
             addToHistory(call)
             callCount += 1
         }
+        recentCalls = Array(callHistory.prefix(20))
     }
 
     // MARK: - Call History
@@ -154,7 +155,6 @@ class CallManager: NSObject, ObservableObject {
         if callHistory.count > maxHistorySize {
             callHistory = Array(callHistory.prefix(maxHistorySize))
         }
-        recentCalls = Array(callHistory.prefix(20))
     }
 
     // MARK: - Bluetooth Communication
