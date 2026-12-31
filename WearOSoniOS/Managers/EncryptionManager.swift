@@ -15,8 +15,8 @@ class EncryptionManager {
     private let sessionKeyTag = "session_key"
     
     // Constants for key derivation
-    private let salt = "WearOS_iOS_Bridge_Salt".data(using: .utf8)!
-    private let info = "Handshake_Session".data(using: .utf8)!
+    private static let salt = "WearOS_iOS_Bridge_Salt".data(using: .utf8)!
+    private static let info = "Handshake_Session".data(using: .utf8)!
     
     init() {
         if !restoreKeysFromKeychain() {
@@ -44,22 +44,37 @@ class EncryptionManager {
     
     /// Returns the public key as Data to share with the Watch
     func getPublicKeyData() -> Data? {
-        return publicKey?.rawRepresentation
+        return publicKey.map(Self.wireRepresentation)
+    }
+
+    /// The watch exchanges uncompressed 65-byte SEC1 points (0x04 || X || Y). CryptoKit calls that
+    /// `x963Representation`; its `rawRepresentation` drops the 0x04 prefix and the watch rejects it.
+    static func wireRepresentation(of publicKey: P256.KeyAgreement.PublicKey) -> Data {
+        publicKey.x963Representation
+    }
+
+    static func deriveSessionKey(
+        privateKey: P256.KeyAgreement.PrivateKey,
+        remotePublicKeyData: Data
+    ) throws -> SymmetricKey {
+        let remotePublicKey = try P256.KeyAgreement.PublicKey(x963Representation: remotePublicKeyData)
+        let sharedSecret = try privateKey.sharedSecretFromKeyAgreement(with: remotePublicKey)
+        return sharedSecret.hkdfDerivedSymmetricKey(
+            using: SHA256.self,
+            salt: salt,
+            sharedInfo: info,
+            outputByteCount: 32 // AES-256
+        )
     }
     
     /// Computes the shared secret using the Watch's public key
     func computeSharedSecret(from remotePublicKeyData: Data) throws {
         guard let privateKey = privateKey else { throw EncryptionError.keysNotGenerated }
         
-        let remotePublicKey = try P256.KeyAgreement.PublicKey(rawRepresentation: remotePublicKeyData)
-        let sharedSecret = try privateKey.sharedSecretFromKeyAgreement(with: remotePublicKey)
-        
         // Derive a symmetric session key from the shared secret
-        self.sessionKey = sharedSecret.hkdfDerivedSymmetricKey(
-            using: SHA256.self,
-            salt: salt,
-            sharedInfo: info,
-            outputByteCount: 32 // AES-256
+        self.sessionKey = try Self.deriveSessionKey(
+            privateKey: privateKey,
+            remotePublicKeyData: remotePublicKeyData
         )
 
         if let sessionKey {

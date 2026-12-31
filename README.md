@@ -156,6 +156,7 @@ Install it through Android Studio or ADB while the watch is still reachable from
 
 - Swift source-tree type checking: clean
 - Swift binary framing smoke test: [main.swift](Tests/BLEFramerSmokeTests/main.swift), covering 0 to 100 KB, MTUs from 20 to 512 bytes, reverse-order reassembly, and rejection of frames beyond the per-message and in-flight bounds
+- Swift key exchange smoke test: [main.swift](Tests/KeyExchangeSmokeTests/main.swift), checking the public key format and session key against a vector produced by the Wear OS code
 - Kotlin/JUnit framing test: [BleFrameAssemblerTest.kt](WearOSCompanion/app/src/test/java/com/wearosios/companion/ble/BleFrameAssemblerTest.kt)
 - End-to-end hardware matrix: [PAIRING_TEST_PLAN.md](PAIRING_TEST_PLAN.md)
 
@@ -166,6 +167,16 @@ xcrun swiftc -module-cache-path /tmp/WearOSModuleCache \
   WearOSoniOS/Managers/BLEFramer.swift Tests/BLEFramerSmokeTests/main.swift \
   -o /tmp/WearOSBLEFramerTests
 /tmp/WearOSBLEFramerTests
+```
+
+And the key exchange check with:
+
+```bash
+xcrun swiftc -module-cache-path /tmp/WearOSModuleCache \
+  WearOSoniOS/Managers/EncryptionManager.swift WearOSoniOS/Utilities/AppLogger.swift \
+  Tests/KeyExchangeSmokeTests/main.swift \
+  -o /tmp/WearOSKeyExchangeTests
+/tmp/WearOSKeyExchangeTests
 ```
 
 Do not call a release production-ready until the physical pairing matrix, 24-hour reconnect run, notification action checks, HealthKit deduplication checks, and store signing builds pass.
